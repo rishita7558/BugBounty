@@ -7,6 +7,9 @@
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { errorHandler } from './middleware/errorHandler.js';
 import { llmRateLimiter, generalRateLimiter } from './middleware/rateLimiter.js';
 import { generateChallenge, reviewCode } from './controllers/challenge.controller.js';
@@ -19,23 +22,44 @@ import {
 
 const app = express();
 
-// Security and request parsing middleware
-app.use(helmet());
+// Trust the first reverse-proxy hop (Render, Railway, Fly.io, etc.) so express-rate-limit
+// accurately identifies client IPs from X-Forwarded-For without throwing validation errors.
+app.set('trust proxy', 1);
+
+// Security and request parsing middleware (CSP tuned for Monaco CDN, Google Fonts, and Blob Web Workers)
+app.use(
+  helmet({
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'", "'unsafe-inline'", "'unsafe-eval'", 'https://cdn.jsdelivr.net'],
+        styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com', 'https://cdn.jsdelivr.net'],
+        fontSrc: ["'self'", 'data:', 'https://fonts.gstatic.com', 'https://cdn.jsdelivr.net'],
+        workerSrc: ["'self'", 'blob:'],
+        imgSrc: ["'self'", 'data:', 'blob:'],
+        connectSrc: ["'self'", 'https://cdn.jsdelivr.net'],
+      },
+    },
+  })
+);
 
 const allowedOrigins = (process.env.ALLOWED_ORIGINS ?? 'http://localhost:5173,http://localhost:4173')
   .split(',')
-  .map((o) => o.trim());
+  .map((o) => o.trim())
+  .filter(Boolean);
 
 app.use(
-  cors({
-    origin: (origin, callback) => {
-      // Allow requests with no origin (such as mobile clients, curl, or internal dev proxies)
-      if (!origin || allowedOrigins.includes(origin)) {
-        return callback(null, true);
-      }
-      return callback(new Error(`Origin ${origin} not allowed by CORS`));
-    },
-    credentials: true,
+  cors((req, callback) => {
+    const origin = req.headers.origin;
+    const host = req.headers.host;
+    const isSameOrigin = Boolean(
+      origin && host && (origin === `https://${host}` || origin === `http://${host}`)
+    );
+
+    if (!origin || isSameOrigin || allowedOrigins.includes(origin)) {
+      return callback(null, { origin: true, credentials: true });
+    }
+    return callback(new Error(`Origin ${origin} not allowed by CORS`), { origin: false });
   })
 );
 
@@ -62,6 +86,21 @@ app.post('/api/hint', llmRateLimiter, getHint);
 app.post('/api/score/validate', generalRateLimiter, validateScore);
 app.post('/api/streak/validate', generalRateLimiter, validateStreak);
 app.post('/api/hint/validate', generalRateLimiter, validateHintRequest);
+
+// Serve built React frontend from client/dist for single-service deployment
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const clientDistDir = path.resolve(__dirname, '../../client/dist');
+if (fs.existsSync(clientDistDir)) {
+  app.use(express.static(clientDistDir));
+
+  // SPA fallback for non-API routes (Express 5 named wildcard syntax)
+  app.get('/{*splat}', (req, res, next) => {
+    if (req.path.startsWith('/api')) {
+      return next();
+    }
+    return res.sendFile(path.join(clientDistDir, 'index.html'));
+  });
+}
 
 // Centralized error handler middleware (must remain final middleware in pipeline)
 app.use(errorHandler);
